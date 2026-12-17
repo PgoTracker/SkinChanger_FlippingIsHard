@@ -94,6 +94,13 @@ namespace CharmReplacer
         // ──────────────────────────────────────────────────────────────────────
 
         /// <summary>Kicks off the manifest request (once). Call at boot.</summary>
+        internal static void Shutdown()
+        {
+            _http.CancelPendingRequests();
+            _queue.Clear();
+            _enqueued.Clear();
+        }
+
         public static void BeginManifestFetch()
         {
             if (!Enabled || _manifestStarted) return;

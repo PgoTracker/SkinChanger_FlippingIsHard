@@ -26,6 +26,16 @@ namespace CharmReplacer
         // Of the entry's height.
         private const float CaptionHeight = 0.27f;
 
+        private static readonly List<GameObject> OwnedTabs = new List<GameObject>();
+        internal static void Shutdown()
+        {
+            foreach (var tab in OwnedTabs)
+                if (tab != null) UnityEngine.Object.DestroyImmediate(tab);
+            OwnedTabs.Clear();
+            _labelledButtons.Clear();
+            _font = null;
+        }
+
         private static TMP_FontAsset _font;
         private static Color _textColor = Color.white;
         // Entry buttons whose icon we hid for a label; the pool reuses them for native skins.
@@ -55,6 +65,7 @@ namespace CharmReplacer
             }
 
             var clone = UnityEngine.Object.Instantiate(template.gameObject, template.transform.parent);
+            OwnedTabs.Add(clone);
             clone.name = TabObjectName;
             clone.transform.SetAsLastSibling();
             var modTab = clone.GetComponent<SkinCategoryTabButton>();

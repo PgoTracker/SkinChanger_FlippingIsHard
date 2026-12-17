@@ -960,6 +960,13 @@ namespace CharmReplacer
             return template;
         }
 
+        internal static void Shutdown()
+        {
+            foreach (var key in new List<IntPtr>(_overlays.Keys)) RemoveOverlay(key);
+            ReleaseLoad();
+            ClearSceneState();
+        }
+
         private static void ReleaseLoad()
         {
             if (_loadHandle.IsValid()) Addressables.ReleaseInstance(_loadHandle);

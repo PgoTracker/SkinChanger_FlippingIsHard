@@ -33,6 +33,8 @@ namespace CharmReplacer
 
         private bool _inMainMenu = false;
 
+        private UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _sceneHook;
+
         public void Awake()
         {
             Instance = this;
@@ -42,7 +44,8 @@ namespace CharmReplacer
             // remote skins from starting.
             try
             {
-                UnityEngine.SceneManagement.SceneManager.sceneLoaded += new Action<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.LoadSceneMode>(OnSceneLoaded);
+                _sceneHook = new Action<Scene, LoadSceneMode>(OnSceneLoaded);
+                SceneManager.sceneLoaded += _sceneHook;
             }
             catch (Exception ex) { Plugin.Log.LogError($"[CharmReplacerBehavior] sceneLoaded hook error: {ex}"); }
 
@@ -70,8 +73,9 @@ namespace CharmReplacer
         {
             try
             {
-                UnityEngine.SceneManagement.SceneManager.sceneLoaded -=
-                    new Action<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.LoadSceneMode>(OnSceneLoaded);
+                if (_sceneHook != null) SceneManager.sceneLoaded -= _sceneHook;
+                _sceneHook = null;
+                Instance = null;
             }
             catch (Exception ex)
             {
