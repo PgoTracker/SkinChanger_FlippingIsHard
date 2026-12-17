@@ -90,6 +90,28 @@ namespace CharmReplacer
             skinUISOKey = !string.IsNullOrEmpty(key) ? key : handler?.DefaultSkinUISO?.AddressableKey ?? skinUISOKey;
         }
 
+        private static bool _restoring;
+
+        internal static void Shutdown()
+        {
+            _restoring = true;
+            try
+            {
+                foreach (var category in new[] { SkinCategory.Cover, SkinCategory.Charm })
+                {
+                    foreach (var dummy in _dummies)
+                        if (dummy != null) TickDummy(dummy, category);
+                    foreach (var visual in _menuVisuals)
+                        if (visual != null) TickMenuVisual(visual, category);
+                }
+            }
+            finally
+            {
+                _restoring = false;
+                ClearSceneState(false);
+            }
+        }
+
         public static void Tick()
         {
             if (Time.time < _nextTick) return;
@@ -188,6 +210,7 @@ namespace CharmReplacer
         {
             // Wait for any load (ours or the game's) before acting, keeping the transition pending.
             if (handler.IsLoading) return;
+            if (_restoring) showCustom = false;
             var key = (owner, category);
             bool wasCustom = _lastVisible.TryGetValue(key, out bool last) && last;
             _lastVisible[key] = showCustom;

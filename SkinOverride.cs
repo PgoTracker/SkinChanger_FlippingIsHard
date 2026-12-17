@@ -111,6 +111,24 @@ namespace CharmReplacer
             _players.Add(skins);
         }
 
+        internal static void Shutdown()
+        {
+            foreach (var skins in _players.ToArray())
+            {
+                if (skins == null) continue;
+                var networked = skins.playerRef?.playerNetworked;
+                if (networked == null) continue;
+                foreach (var category in new[] { SkinCategory.Cover, SkinCategory.Charm })
+                {
+                    if (!_lastVisible.TryGetValue((skins.Pointer, category), out var shown) || !shown) continue;
+                    var handler = GetHandler(skins.skinsHandlerMap, category);
+                    if (handler != null) RestorePlayer(skins, networked, handler, category);
+                }
+            }
+            _players.Clear();
+            ClearSceneState();
+        }
+
         public static void ClearSceneState()
         {
             _nextRescan = 0f;

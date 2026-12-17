@@ -17,6 +17,27 @@ public class Plugin : BasePlugin
     internal static string PluginDirectory;
     private Harmony _harmony;
 
+    private CharmReplacerBehavior _component;
+
+    public override bool Unload()
+    {
+        _harmony?.UnpatchSelf();
+        _harmony = null;
+        if (_component != null) UnityEngine.Object.DestroyImmediate(_component);
+        _component = null;
+        ModPanel.Close();
+        RemoteSkinService.Shutdown();
+        ModMenuTab.Shutdown();
+        IconStudio.Shutdown();
+        SkinOverride.Shutdown();
+        LocalVisuals.Shutdown();
+        CharmSystem.Shutdown();
+        SkinSystem.ClearMaterialCache();
+        PlayerIdentity.ClearCaches();
+        CoverExtras.Shutdown();
+        return true;
+    }
+
     public override void Load()
     {
         Log = base.Log;
@@ -60,7 +81,7 @@ public class Plugin : BasePlugin
         CoverExtras.Init(jumpGlow, jumpStyle, colors);
 
         ClassInjector.RegisterTypeInIl2Cpp<CharmReplacerBehavior>();
-        AddComponent<CharmReplacerBehavior>();
+        _component = AddComponent<CharmReplacerBehavior>();
 
         InstallPatches();
 

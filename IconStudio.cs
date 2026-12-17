@@ -273,6 +273,17 @@ namespace CharmReplacer
             _job = null;
         }
 
+        internal static void Shutdown()
+        {
+            if (_job != null) Cleanup(_job);
+            _job = null;
+            _queue.Clear();
+            foreach (var sprite in _sprites.Values)
+                if (sprite != null) UnityEngine.Object.Destroy(sprite);
+            _sprites.Clear();
+            _spriteSources.Clear();
+        }
+
         private static void Cleanup(Job job)
         {
             if (job.Camera != null) UnityEngine.Object.Destroy(job.Camera.gameObject);

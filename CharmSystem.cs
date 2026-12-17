@@ -34,6 +34,27 @@ namespace CharmReplacer
 
         // --- Public API ---
 
+        internal static void Shutdown()
+        {
+            foreach (var go in CharmState.ReplacedOriginalCharmGOs.Values)
+                if (go != null) go.SetActive(true);
+            CharmState.ReplacedOriginalCharmGOs.Clear();
+            if (CharmState.CustomPrefab != null) UnityEngine.Object.Destroy(CharmState.CustomPrefab);
+            CharmState.CustomPrefab = null;
+            foreach (var prefab in CharmState.PlayerCharmPrefabs.Values)
+                if (prefab != null) UnityEngine.Object.Destroy(prefab);
+            CharmState.PlayerCharmPrefabs.Clear();
+            CharmState.CharmedMeshFilterIds.Clear();
+            _charmBundleQueue.Clear();
+            _bundleRequest?.Abort();
+            _bundleRequest?.Dispose();
+            _bundleRequest = null;
+            _extractionRequest = null;
+            if (_extractingBundle != null) _extractingBundle.Unload(false);
+            _extractingBundle = null;
+            _isLoadingBundle = false;
+        }
+
         public static void LoadCharmMesh()
         {
             try
