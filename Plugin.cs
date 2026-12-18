@@ -10,9 +10,12 @@ using System.Collections.Generic;
 
 namespace CharmReplacer;
 
-[BepInPlugin("com.dani.charmreplacer", "CharmReplacer", "1.8.1")]
+[BepInPlugin("com.dani.charmreplacer", "CharmReplacer", "1.8.2")]
 public class Plugin : BasePlugin
 {
+    private const string DefaultBackend = "https://raw.githubusercontent.com/PgoTracker/charm-skins-data/main";
+    private const string PreviousBackend = "https://raw.githubusercontent.com/d1ll3x3/charm-skins-data/main";
+
     internal static new ManualLogSource Log;
     internal static string PluginDirectory;
     private Harmony _harmony;
@@ -47,8 +50,11 @@ public class Plugin : BasePlugin
         var enableRemote = Config.Bind("RemoteSkins", "Enabled", true,
             "Automatically download skins/charms from the web backend.");
         var backendUrl = Config.Bind("RemoteSkins", "BackendBaseUrl",
-            "https://raw.githubusercontent.com/d1ll3x3/charm-skins-data/main",
+            DefaultBackend,
             "Backend base URL (raw GitHub base of the skins data repo). Empty = disabled.");
+        // BepInEx retains the previously saved default across plugin updates.
+        if (string.Equals(backendUrl.Value?.Trim().TrimEnd('/'), PreviousBackend, StringComparison.Ordinal))
+            backendUrl.Value = DefaultBackend;
         RemoteSkinService.Enabled = enableRemote.Value && !string.IsNullOrWhiteSpace(backendUrl.Value);
         RemoteSkinService.BaseUrl = backendUrl.Value?.Trim();
 
