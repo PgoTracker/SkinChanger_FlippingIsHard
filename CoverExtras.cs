@@ -969,8 +969,9 @@ namespace CharmReplacer
 
         private static void ReleaseLoad()
         {
-            if (_loadHandle.IsValid()) Addressables.ReleaseInstance(_loadHandle);
+            var handle = _loadHandle;
             _loadHandle = default;
+            if (handle is not null && handle.IsValid()) Addressables.ReleaseInstance(handle);
         }
 
         /// <summary>

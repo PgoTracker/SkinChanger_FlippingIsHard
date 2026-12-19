@@ -31,6 +31,7 @@ namespace CharmReplacer
         public static bool Enabled = false;
         public static string BaseUrl = "";
 
+        private static volatile bool _shuttingDown;
         private static readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
         // --- Manifest ---
@@ -88,7 +89,17 @@ namespace CharmReplacer
 
         private static readonly Queue<Pending> _queue = new Queue<Pending>();
         private static readonly HashSet<string> _enqueued = new HashSet<string>(StringComparer.Ordinal);
-        private static Task<bool> _activeTask;
+        private sealed class Prepared
+        {
+            public bool Missing;
+            public Color32[] Pixels;
+            public int Width, Height;
+        }
+
+        private static readonly Queue<Pending> _misses = new Queue<Pending>();
+        private static Task<Prepared> _activeTask;
+        private static int _preparedCount;
+        private static double _peakApplyMs;
         private static Pending _active;
 
         // ──────────────────────────────────────────────────────────────────────
@@ -96,8 +107,11 @@ namespace CharmReplacer
         /// <summary>Kicks off the manifest request (once). Call at boot.</summary>
         internal static void Shutdown()
         {
+            _shuttingDown = true;
             _http.CancelPendingRequests();
             _queue.Clear();
+            _misses.Clear();
+            _activeTask = null;
             _enqueued.Clear();
         }
 
@@ -370,6 +384,10 @@ namespace CharmReplacer
                     EmissionHash = NullIfDash(cols[3]),
                     CharmHash = NullIfDash(cols[4]),
                 };
+                // Steam IDs from remote manifests are also used as local filenames.
+                if (e.SteamId.Length != 0 && !ulong.TryParse(e.SteamId,
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+                    continue;
                 if (!string.IsNullOrEmpty(e.SteamId)) _bySteamId[e.SteamId] = e;
                 if (!string.IsNullOrEmpty(e.Name)) _byName[e.Name] = e;
             }
@@ -395,7 +413,7 @@ namespace CharmReplacer
                 EnqueueEntry(kv.Value, kv.Value.Name);
                 n++;
             }
-            Plugin.Log.LogInfo($"[Remote] Menu sync: checked {n} manifest entries (downloads only the changed ones).");
+            Plugin.Log.LogInfo($"[Remote] Menu sync: scheduled {n} manifest entries (downloads only the changed ones).");
         }
 
         /// <summary>
@@ -455,63 +473,81 @@ namespace CharmReplacer
             if (_enqueued.Contains(url)) return;
             if (_retryAfter.TryGetValue(url, out var until) && Time.time < until) return;
 
-            // Cache: if the file exists and the .hash sidecar matches, reuse it.
-            if (File.Exists(destPath) && ReadHashSidecar(destPath) == hash)
-            {
-                Plugin.Log.LogDebug($"[Remote] Cache hit '{nick}' ({kind}); loading from disk.");
-                ApplyToState(destPath, kind, nick, own: false);
-                _appliedHash[applyKey] = hash;
-                return;
-            }
-
             _enqueued.Add(url);
             _queue.Enqueue(new Pending { Url = url, DestPath = destPath, Kind = kind, Nick = nick, Hash = hash, Own = false });
-            Plugin.Log.LogInfo($"[Remote] Queued download '{nick}' ({kind}).");
+
+        }
+
+        // Cache probes run before network misses. One prepared image at a time bounds
+        // memory, and only this tick touches Unity objects and the per-player maps.
+        private static async Task<Prepared> Prepare(Pending item, bool download)
+        {
+            if (_shuttingDown) return null;
+            if (!download)
+            {
+                if (!File.Exists(item.DestPath) || ReadHashSidecar(item.DestPath) != item.Hash)
+                    return new Prepared { Missing = true };
+            }
+            else
+            {
+                if (!await DownloadToFileAsync(item.Url, item.DestPath, item.Hash).ConfigureAwait(false)
+                    || _shuttingDown) return null;
+                WriteHashSidecar(item.DestPath, item.Hash);
+            }
+            var asset = new Prepared();
+            if (item.Kind != "charm" && !_shuttingDown)
+                asset.Pixels = SkinLoader.LoadPixels(item.DestPath, out asset.Width, out asset.Height);
+            return asset;
         }
 
         private static void TickDownloads()
         {
-            // One download in flight at a time (smooths network use and simplifies state).
+            if (_shuttingDown) return;
             if (_activeTask != null)
             {
                 if (!_activeTask.IsCompleted) return;
-
+                bool retryDownload = false;
                 try
                 {
-                    if (!_activeTask.IsFaulted && !_activeTask.IsCanceled && _activeTask.Result)
+                    var asset = _activeTask.GetAwaiter().GetResult();
+                    if (asset == null) throw new IOException("Download failed or stale");
+                    if (asset.Missing)
                     {
-                        WriteHashSidecar(_active.DestPath, _active.Hash);
-                        Plugin.Log.LogInfo($"[Remote] ✓ Downloaded '{_active.Nick}' ({_active.Kind}).");
-                        ApplyToState(_active.DestPath, _active.Kind, _active.Nick, _active.Own);
-                        string applyKey = (_active.Own ? "__own__" : _active.Nick) + "|" + _active.Kind;
-                        _appliedHash[applyKey] = _active.Hash;
+                        _misses.Enqueue(_active);
+                        retryDownload = true;
                     }
                     else
                     {
-                        // Network error or hash mismatch (stale CDN). Cooldown, then a later poll
-                        // retries — self-healing once the CDN serves the bytes matching the hash.
-                        _retryAfter[_active.Url] = Time.time + 20f;
-                        Plugin.Log.LogWarning($"[Remote] Download failed/stale '{_active.Nick}' ({_active.Kind}); will retry.");
+                        var timer = System.Diagnostics.Stopwatch.StartNew();
+                        ApplyToState(_active.DestPath, _active.Kind, _active.Nick, _active.Own, asset);
+                        _peakApplyMs = Math.Max(_peakApplyMs, timer.Elapsed.TotalMilliseconds);
+                        _preparedCount++;
+                        _appliedHash[(_active.Own ? "__own__" : _active.Nick) + "|" + _active.Kind] = _active.Hash;
                     }
                 }
                 catch (Exception ex)
                 {
-                    Plugin.Log.LogError($"[Remote] Post-download error: {ex.Message}");
+                    _retryAfter[_active.Url] = Time.time + 20f;
+                    Plugin.Log.LogWarning($"[Remote] Failed to prepare {_active.Nick} ({_active.Kind}): {ex.Message}");
                 }
                 finally
                 {
-                    // Always drop the in-flight marker: on success the hash gate prevents re-enqueue,
-                    // on failure the cooldown does, and a later manifest change re-enqueues a new URL.
-                    _enqueued.Remove(_active.Url);
+                    if (!retryDownload) _enqueued.Remove(_active.Url);
                     _activeTask = null;
                 }
-                return;
             }
 
-            if (_queue.Count == 0) return;
-
-            _active = _queue.Dequeue();
-            _activeTask = DownloadToFileAsync(_active.Url, _active.DestPath, _active.Hash);
+            if (_queue.Count == 0 && _misses.Count == 0)
+            {
+                if (_preparedCount > 0)
+                    Plugin.Log.LogInfo($"[Remote] Prepared {_preparedCount} assets across frames; peak main-thread apply {_peakApplyMs:F1} ms.");
+                _preparedCount = 0;
+                _peakApplyMs = 0;
+                return;
+            }
+            bool miss = _queue.Count == 0;
+            var item = _active = (miss ? _misses : _queue).Dequeue();
+            _activeTask = Task.Run(() => Prepare(item, miss || item.Own));
         }
 
         /// <summary>
@@ -524,7 +560,7 @@ namespace CharmReplacer
             try
             {
                 byte[] data = await _http.GetByteArrayAsync(url).ConfigureAwait(false);
-                if (data == null || data.Length == 0) return false;
+                if (_shuttingDown || data == null || data.Length == 0) return false;
                 if (!string.IsNullOrEmpty(expectedHash))
                 {
                     string actual = Sha256Hex(data);
@@ -534,9 +570,18 @@ namespace CharmReplacer
                         return false;
                     }
                 }
-                Directory.CreateDirectory(Path.GetDirectoryName(destPath));
+                // Awake creates the cache directories. Never recreate a folder moved by ScriptEngine.
+                if (_shuttingDown || !Directory.Exists(Path.GetDirectoryName(destPath))) return false;
                 File.WriteAllBytes(destPath, data);
                 return true;
+            }
+            catch (DirectoryNotFoundException) when (!Directory.Exists(Path.GetDirectoryName(destPath)))
+            {
+                return false; // The plugin moved between the directory check and the write.
+            }
+            catch (OperationCanceledException) when (_shuttingDown)
+            {
+                return false;
             }
             catch (Exception ex)
             {
@@ -555,7 +600,7 @@ namespace CharmReplacer
         }
 
         /// <summary>Applies a freshly downloaded/cached asset to the mod state live.</summary>
-        private static void ApplyToState(string path, string kind, string nick, bool own)
+        private static void ApplyToState(string path, string kind, string nick, bool own, Prepared asset)
         {
             try
             {
@@ -564,7 +609,7 @@ namespace CharmReplacer
                     // The local player's own assets feed the same state the boot loaders use.
                     if (kind == "skin")
                     {
-                        var tex = SkinLoader.LoadTextureFromFile(path, "CustomPlayerSkin");
+                        var tex = SkinLoader.Upload(asset.Pixels, asset.Width, asset.Height, "CustomPlayerSkin");
                         if (tex != null)
                         {
                             CharmState.CustomSkinTexture = tex;
@@ -574,7 +619,7 @@ namespace CharmReplacer
                     }
                     else if (kind == "emission")
                     {
-                        var tex = SkinLoader.LoadTextureFromFile(path, "CustomPlayerSkinEmission");
+                        var tex = SkinLoader.Upload(asset.Pixels, asset.Width, asset.Height, "CustomPlayerSkinEmission");
                         if (tex != null)
                         {
                             CharmState.CustomSkinEmissionTexture = tex;
@@ -591,7 +636,7 @@ namespace CharmReplacer
 
                 if (kind == "skin")
                 {
-                    var tex = SkinLoader.LoadTextureFromFile(path, $"skin_{nick}");
+                    var tex = SkinLoader.Upload(asset.Pixels, asset.Width, asset.Height, $"skin_{nick}");
                     if (tex != null)
                     {
                         CharmState.PlayerBaseTextures[nick] = tex;
@@ -602,7 +647,7 @@ namespace CharmReplacer
                 }
                 else if (kind == "emission")
                 {
-                    var tex = SkinLoader.LoadTextureFromFile(path, $"skinemission_{nick}");
+                    var tex = SkinLoader.Upload(asset.Pixels, asset.Width, asset.Height, $"skinemission_{nick}");
                     if (tex != null)
                     {
                         CharmState.PlayerEmissionTextures[nick] = tex;
@@ -629,7 +674,7 @@ namespace CharmReplacer
             try
             {
                 string p = assetPath + ".hash";
-                return File.Exists(p) ? File.ReadAllText(p).Trim() : null;
+                return File.Exists(p) ? System.Text.Encoding.UTF8.GetString(SkinLoader.ReadCacheBytes(p)).TrimStart('\uFEFF').Trim() : null;
             }
             catch { return null; }
         }

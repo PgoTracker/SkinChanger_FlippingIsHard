@@ -11,6 +11,21 @@ namespace CharmReplacer
     {
         private static readonly byte[] s_pngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
 
+        // Hold the file only for the read, never for PNG decoding or GPU upload.
+        internal static byte[] ReadCacheBytes(string path)
+        {
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
+            var bytes = new byte[checked((int)input.Length)];
+            for (int offset = 0; offset < bytes.Length;)
+            {
+                int n = input.Read(bytes, offset, bytes.Length - offset);
+                if (n == 0) throw new EndOfStreamException(path);
+                offset += n;
+            }
+            return bytes;
+        }
+
         /// <summary>
         /// Load a PNG into a Unity Texture2D. Decoded with the BCL (zlib + PNG row filters): the game's
         /// IL2CPP build strips the managed ImageConversion.LoadImage, and System.Drawing.Common had to
@@ -22,16 +37,9 @@ namespace CharmReplacer
             if (!File.Exists(path)) return null;
             try
             {
-                var pixels = DecodePng(File.ReadAllBytes(path), out int w, out int h);
+                var pixels = DecodePng(ReadCacheBytes(path), out int w, out int h);
 
-                var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
-                tex.SetPixels32(pixels);
-                tex.Apply(false, false);
-                tex.name = texName;
-                tex.hideFlags = HideFlags.DontUnloadUnusedAsset;
-                tex.wrapMode = TextureWrapMode.Clamp;
-                tex.filterMode = FilterMode.Bilinear;
-                return tex;
+                return Upload(pixels, w, h, texName);
             }
             catch (Exception ex)
             {
@@ -40,9 +48,26 @@ namespace CharmReplacer
             }
         }
 
+        // Texture creation and upload must run on the Unity thread.
+        internal static Texture2D Upload(Color32[] pixels, int w, int h, string texName)
+        {
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            tex.name = texName;
+            tex.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            return tex;
+        }
+
+        // Write the blittable struct directly, without invoking IL2CPP constructors on a worker.
+        private static Color32 Pixel(byte r, byte g, byte b, byte a) =>
+            new Color32 { r = r, g = g, b = b, a = a };
+
         /// <summary>A PNG file's pixels, bottom-up (Unity's order).</summary>
         public static Color32[] LoadPixels(string path, out int width, out int height) =>
-            DecodePng(File.ReadAllBytes(path), out width, out height);
+            DecodePng(ReadCacheBytes(path), out width, out height);
 
         private static Color32[] DecodePng(byte[] data, out int width, out int height)
         {
@@ -158,17 +183,17 @@ namespace CharmReplacer
             byte C(int k) => line[offset + k * sample];
             switch (colorType)
             {
-                case 0: { byte g = C(0); return new Color32(g, g, g, 255); }
-                case 2: return new Color32(C(0), C(1), C(2), 255);
+                case 0: { byte g = C(0); return Pixel(g, g, g, 255); }
+                case 2: return Pixel(C(0), C(1), C(2), 255);
                 case 3:
                 {
                     int index = line[offset];
-                    if (index * 3 + 2 >= palette.Length) return new Color32(0, 0, 0, 255);
+                    if (index * 3 + 2 >= palette.Length) return Pixel(0, 0, 0, 255);
                     byte alpha = paletteAlpha != null && index < paletteAlpha.Length ? paletteAlpha[index] : (byte)255;
-                    return new Color32(palette[index * 3], palette[index * 3 + 1], palette[index * 3 + 2], alpha);
+                    return Pixel(palette[index * 3], palette[index * 3 + 1], palette[index * 3 + 2], alpha);
                 }
-                case 4: { byte g = C(0); return new Color32(g, g, g, C(1)); }
-                default: return new Color32(C(0), C(1), C(2), C(3));
+                case 4: { byte g = C(0); return Pixel(g, g, g, C(1)); }
+                default: return Pixel(C(0), C(1), C(2), C(3));
             }
         }
 

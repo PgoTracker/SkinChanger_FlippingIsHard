@@ -10,11 +10,18 @@ using System.Collections.Generic;
 
 namespace CharmReplacer;
 
-[BepInPlugin("com.dani.charmreplacer", "CharmReplacer", "1.8.2")]
+[BepInPlugin("com.dani.charmreplacer", "CharmReplacer", "1.8.6")]
 public class Plugin : BasePlugin
 {
     private const string DefaultBackend = "https://raw.githubusercontent.com/PgoTracker/charm-skins-data/main";
-    private const string PreviousBackend = "https://raw.githubusercontent.com/d1ll3x3/charm-skins-data/main";
+    private const string TemporaryBackend = "https://raw.githubusercontent.com/d1ll3x3/charm-skins-data/main";
+
+    internal static string ResolveBackend(string configured)
+    {
+        string url = configured?.Trim() ?? "";
+        return string.Equals(url.TrimEnd('/'), DefaultBackend, StringComparison.OrdinalIgnoreCase)
+            ? TemporaryBackend : url;
+    }
 
     internal static new ManualLogSource Log;
     internal static string PluginDirectory;
@@ -52,11 +59,9 @@ public class Plugin : BasePlugin
         var backendUrl = Config.Bind("RemoteSkins", "BackendBaseUrl",
             DefaultBackend,
             "Backend base URL (raw GitHub base of the skins data repo). Empty = disabled.");
-        // BepInEx retains the previously saved default across plugin updates.
-        if (string.Equals(backendUrl.Value?.Trim().TrimEnd('/'), PreviousBackend, StringComparison.Ordinal))
-            backendUrl.Value = DefaultBackend;
-        RemoteSkinService.Enabled = enableRemote.Value && !string.IsNullOrWhiteSpace(backendUrl.Value);
-        RemoteSkinService.BaseUrl = backendUrl.Value?.Trim();
+        // Temporary feed override. Keep the stored URL intact for the switch back.
+        RemoteSkinService.BaseUrl = ResolveBackend(backendUrl.Value);
+        RemoteSkinService.Enabled = enableRemote.Value && !string.IsNullOrWhiteSpace(RemoteSkinService.BaseUrl);
 
         // --- Config: toggled from the "Custom" entries of the game's customization screen ---
         var customCover = Config.Bind("NativeMenu", "CustomCoverEnabled", true,

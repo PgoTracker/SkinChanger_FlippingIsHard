@@ -121,12 +121,16 @@ namespace CharmReplacer
                     {
                         string label = _currentCharmPlayer ?? "local";
                         Plugin.Log.LogError($"[CharmBundle] WebRequest Error for '{label}': {_bundleRequest.error}");
+                    }
+
+                    // Finish the old request before starting a replacement, including error paths.
+                    _bundleRequest.Dispose();
+                    _bundleRequest = null;
+                    if (_extractionRequest == null)
+                    {
                         _isLoadingBundle = false;
                         StartNextBundle();
                     }
-
-                    _bundleRequest.Dispose();
-                    _bundleRequest = null;
                 }
                 else if (_extractionRequest != null)
                 {
@@ -144,7 +148,7 @@ namespace CharmReplacer
                     _isLoadingBundle = false;
 
                     if (stored)
-                        CharmReplacerBehavior.Instance?.TriggerImmediateReplacement();
+                        CharmReplacerBehavior.Instance?.RequestGameFastPoll();
 
                     StartNextBundle();
                 }
@@ -351,7 +355,8 @@ namespace CharmReplacer
             string label = _currentCharmPlayer ?? "local";
             Plugin.Log.LogInfo($"[Charm] Loading bundle for '{label}': {path}");
 
-            string uri = "file:///" + path.Replace("\\", "/");
+            // Escape the literal plus in catalog folder names for Unity's file URL parser.
+            string uri = new Uri(Path.GetFullPath(path)).AbsoluteUri.Replace("+", "%2B");
             _bundleRequest = UnityEngine.Networking.UnityWebRequestAssetBundle.GetAssetBundle(uri);
             _bundleRequest.SendWebRequest();
             _isLoadingBundle = true;

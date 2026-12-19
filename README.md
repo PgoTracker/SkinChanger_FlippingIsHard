@@ -1,5 +1,7 @@
 # Charm & Skin Replacer
 
+Version 1.8.6 temporarily reads remote skins, emissions and charms from [d1ll3x3/charm-skins-data](https://github.com/d1ll3x3/charm-skins-data) for installations using the PgoTracker default. Your saved URL stays unchanged. Custom servers and disabled remote downloads are respected.
+
 ## Features
 
 - **Full game support**: v1.5+ targets the Steam release of *Flipping is Hard* (the v1.7 skin rework,
