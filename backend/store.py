@@ -4,7 +4,7 @@ Storage backends for the Charm & Skin Replacer service.
 Two interchangeable stores, selected by environment:
 
   * LocalStore  — files on disk. Used for local development/testing.
-  * GitHubStore — a GitHub repository via the Contents API. Used in production: the repo
+  * GitHubStore — a GitHub repository via the Git Data API. Used in production: the repo
                   is free, has no card requirement, and is served through GitHub's CDN
                   (raw.githubusercontent.com), so the mod downloads straight from GitHub and
                   the upload app never has to stay awake to serve reads.
@@ -114,107 +114,64 @@ class LocalStore:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# GitHub repository store (Contents API)
-# ──────────────────────────────────────────────────────────────────────────────
-
-
+# Publish the file and both lookup tables at the same branch head.
 class GitHubStore:
-    def __init__(self, repo: str, token: str, branch: str = "main"):
-        self.repo = repo            # "owner/name"
-        self.token = token
+    def __init__(self, repo, token, branch="main"):
         self.branch = branch
-        self.api = f"https://api.github.com/repos/{repo}/contents"
-        self._headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
+        self.api = "https://api.github.com/repos/" + repo
+        self.headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
 
-    async def _get(self, path: str):
-        """Return (bytes, sha) for a file, or (None, None) if it does not exist."""
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(f"{self.api}/{path}", params={"ref": self.branch}, headers=self._headers)
-            if r.status_code == 404:
-                return None, None
-            r.raise_for_status()
-            data = r.json()
-            sha = data.get("sha")
-            # The Contents API inlines base64 only for files <= 1 MB; larger files come back
-            # with empty content and must be fetched via download_url.
-            if data.get("encoding") == "base64" and data.get("content"):
-                return base64.b64decode(data["content"]), sha
-            dl = data.get("download_url")
-            if dl:
-                rd = await client.get(dl, headers=self._headers)
-                rd.raise_for_status()
-                return rd.content, sha
-            return b"", sha
-
-    async def _put(self, path: str, data: bytes, message: str) -> None:
-        _, sha = await self._get(path)
-        body = {
-            "message": message,
-            "content": base64.b64encode(data).decode("ascii"),
-            "branch": self.branch,
-        }
-        if sha:
-            body["sha"] = sha
-        async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.put(f"{self.api}/{path}", json=body, headers=self._headers)
+    async def read(self, client, path, ref):
+        r = await client.get(self.api + "/contents/" + path, params={"ref": ref},
+                             headers={"Accept": "application/vnd.github.raw+json"})
         r.raise_for_status()
+        return r.content
 
-    async def _delete(self, path: str, message: str) -> None:
-        _, sha = await self._get(path)
-        if not sha:
-            return
-        body = {"message": message, "sha": sha, "branch": self.branch}
-        async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.request("DELETE", f"{self.api}/{path}", json=body, headers=self._headers)
-        r.raise_for_status()
+    async def load_index(self):
+        async with httpx.AsyncClient(headers=self.headers, timeout=25) as c:
+            return json.loads(await self.read(c, INDEX_PATH, self.branch))
 
-    async def load_index(self) -> dict:
-        data, _ = await self._get(INDEX_PATH)
-        if not data:
-            return {}
-        try:
-            return json.loads(data.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return {}
+    async def get_blob(self, steamid, kind):
+        async with httpx.AsyncClient(headers=self.headers, timeout=30) as c:
+            return await self.read(c, asset_path(steamid, kind), self.branch)
 
-    async def save_index(self, index: dict) -> None:
-        await self._put(INDEX_PATH, json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8"),
-                        "Update index")
-        # The mod reads this committed manifest from raw.githubusercontent.
-        await self._put(MANIFEST_PATH, build_manifest_tsv(index).encode("utf-8"), "Update manifest")
+    async def publish(self, sid, kind, data, update):
+        async with httpx.AsyncClient(headers=self.headers, timeout=45) as c:
+            async def post(path, payload):
+                r = await c.post(self.api + "/git/" + path, json=payload)
+                r.raise_for_status()
+                return r.json()["sha"]
 
-    async def put_blob(self, steamid: str, kind: str, data: bytes) -> None:
-        await self._put(asset_path(steamid, kind), data, f"Upload {kind} for {steamid}")
-
-    async def get_blob(self, steamid: str, kind: str) -> Optional[bytes]:
-        data, _ = await self._get(asset_path(steamid, kind))
-        return data
-
-    async def delete_blob(self, steamid: str, kind: str) -> None:
-        await self._delete(asset_path(steamid, kind), f"Delete {kind} for {steamid}")
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Factory
-# ──────────────────────────────────────────────────────────────────────────────
+            blob = None
+            for attempt in range(3):
+                r = await c.get(self.api + "/commits/" + self.branch)
+                r.raise_for_status()
+                head = r.json()
+                index = json.loads(await self.read(c, INDEX_PATH, head["sha"]))
+                changed = update(index)
+                if not changed:
+                    return
+                if data is not None and blob is None:
+                    blob = await post("blobs", {"encoding": "base64", "content": base64.b64encode(data).decode()})
+                files = [{"path": asset_path(sid, kind), "sha": blob},
+                         {"path": INDEX_PATH, "content": json.dumps(index, ensure_ascii=False, indent=2)},
+                         {"path": MANIFEST_PATH, "content": build_manifest_tsv(index)}]
+                tree = await post("trees", {"base_tree": head["commit"]["tree"]["sha"],
+                                  "tree": [dict(f, mode="100644", type="blob") for f in files]})
+                commit = await post("commits", {"message": ("Upload " if data else "Remove ") + kind + " for " + sid,
+                                               "tree": tree, "parents": [head["sha"]]})
+                r = await c.patch(self.api + "/git/refs/heads/" + self.branch, json={"sha": commit, "force": False})
+                if r.status_code in (409, 422) and attempt < 2:
+                    continue
+                r.raise_for_status()
+                return
 
 
 def get_store():
-    """GitHubStore when GITHUB_TOKEN + GITHUB_REPO are set, else LocalStore."""
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    repo = os.environ.get("GITHUB_REPO", "").strip()
-    if token and repo:
-        branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
-        return GitHubStore(repo, token, branch)
-    root = Path(os.environ.get("STORAGE_DIR", "storage")).resolve()
-    return LocalStore(root)
-
-
-def store_kind() -> str:
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    repo = os.environ.get("GITHUB_REPO", "").strip()
-    return "github" if (token and repo) else "local"
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    repo = os.getenv("GITHUB_REPO", "").strip()
+    if repo == "PgoTracker/charm-skins-data" and token:
+        return GitHubStore(repo, token)
+    if os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_HOSTNAME") or repo or token:
+        raise RuntimeError("Configure GITHUB_REPO=PgoTracker/charm-skins-data and GITHUB_TOKEN.")
+    return LocalStore(Path(os.getenv("STORAGE_DIR", "storage")).resolve())
